@@ -1,0 +1,975 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>F1 Strategy Dashboard — Live Data Replay</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;600;800&display=swap');
+        body { font-family: 'Inter', sans-serif; }
+        .font-mono { font-family: 'JetBrains Mono', monospace; }
+        .custom-scrollbar::-webkit-scrollbar { width: 4px; height: 4px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: rgba(0,0,0,0.2); }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.15); border-radius: 4px; }
+        .custom-scrollbar::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.3); }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+        .animate-fade-in { animation: fadeIn 0.3s ease-out forwards; }
+        @keyframes slideIn { from { transform: translateX(100%); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
+        .animate-slide-in { animation: slideIn 0.3s ease-out forwards; }
+        .dot-transition { transition: transform 1.1s linear; }
+        input[type=range] { -webkit-appearance: none; background: transparent; }
+        input[type=range]::-webkit-slider-runnable-track { height: 4px; background: rgba(255,255,255,0.15); border-radius: 4px; }
+        input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; margin-top: -5px; width: 14px; height: 14px; border-radius: 50%; background: #3b82f6; box-shadow: 0 0 8px rgba(59,130,246,0.8); }
+    </style>
+</head>
+<body class="bg-black text-slate-100 overflow-hidden select-none">
+    <div id="root"></div>
+
+    <script type="text/babel">
+      const { useState, useEffect, useRef, useMemo, useCallback } = React;
+
+      const OPENF1 = "https://api.openf1.org/v1";
+      const ANTHROPIC_MODEL = "claude-sonnet-4-6";
+      const SPEED_MS = { 0.5: 4000, 1: 2200, 2: 1100, 4: 550 };
+
+      // ---------- helpers ----------
+      const fmtLap = (sec) => {
+        if (sec === null || sec === undefined || isNaN(sec)) return '—';
+        const m = Math.floor(sec / 60);
+        const s = (sec % 60).toFixed(3).padStart(6, '0');
+        return `${m}:${s}`;
+      };
+      const fmtSector = (sec) => (sec === null || sec === undefined || isNaN(sec)) ? '—' : sec.toFixed(3);
+      const fmtGap = (v) => (v === null || v === undefined || isNaN(v)) ? '—' : (v <= 0.0005 ? 'LEADER' : `+${Number(v).toFixed(3)}s`);
+      const fmtInterval = (v) => (v === null || v === undefined || isNaN(v)) ? '—' : `+${Number(v).toFixed(3)}s`;
+
+      // binary search: latest entry with date <= target from array sorted ascending by 'date'
+      function latestAtOrBefore(arr, targetIso) {
+        if (!arr || arr.length === 0 || !targetIso) return null;
+        let lo = 0, hi = arr.length - 1, ans = null;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          if (arr[mid].date <= targetIso) { ans = arr[mid]; lo = mid + 1; }
+          else hi = mid - 1;
+        }
+        return ans || arr[0];
+      }
+
+      async function getJSON(url, attempt = 1) {
+        let res;
+        try {
+          res = await fetch(url);
+        } catch (networkErr) {
+          if (attempt < 4) { await new Promise(r => setTimeout(r, 400 * attempt)); return getJSON(url, attempt + 1); }
+          throw new Error(`Network error reaching OpenF1 (${networkErr.message}) — ${url}`);
+        }
+        if (res.status === 429 && attempt < 5) {
+          await new Promise(r => setTimeout(r, 600 * attempt));
+          return getJSON(url, attempt + 1);
+        }
+        if (!res.ok) {
+          let body = '';
+          try { body = await res.text(); } catch (e) {}
+          throw new Error(`OpenF1 returned ${res.status} ${res.statusText} for ${url}${body ? ` — ${body.slice(0, 200)}` : ''}`);
+        }
+        try {
+          return await res.json();
+        } catch (e) {
+          throw new Error(`OpenF1 returned invalid JSON for ${url}`);
+        }
+      }
+
+      // fetch a batch of URLs sequentially with a short stagger, to stay under rate limits
+      async function getJSONSequential(urls) {
+        const out = [];
+        for (const url of urls) {
+          out.push(await getJSON(url));
+          await new Promise(r => setTimeout(r, 180));
+        }
+        return out;
+      }
+
+      const IconMapPin = () => (<svg className="w-3 h-3 inline text-red-400" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z"/><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z"/></svg>);
+      const IconRefresh = ({ className }) => (<svg className={`w-3 h-3 inline ${className}`} fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>);
+      const IconFlag = ({ className }) => (<svg className={`w-3.5 h-3.5 inline ${className}`} fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 21v-4m0 0V5a2 2 0 012-2h6.5l1 1H21l-3 6 3 6h-8.5l-1-1H5a2 2 0 00-2 2zm9-13.5V9"/></svg>);
+      const IconThermometer = () => (<svg className="w-3 h-3 inline text-amber-400" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 19v-6a3 3 0 013-3 3 3 0 013 3v6a3 3 0 11-6 0z"/><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9V3"/></svg>);
+      const IconWind = () => (<svg className="w-3 h-3 inline text-sky-400" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M14.828 14.828a4 4 0 01-5.656 0M9 10h.01M15 10h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>);
+      const IconFlame = () => (<svg className="w-3 h-3 inline text-blue-400" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M17.657 18.657A8 8 0 016.343 7.343S7 9 9 10c0-2 .5-5 2.986-7C14 5 16.09 5.777 17.656 7.343A7.975 7.975 0 0120 13a7.975 7.975 0 01-2.343 5.657z"/></svg>);
+      const IconTrophy = () => (<svg className="w-3.5 h-3.5 inline text-amber-300" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 3v4M19 3v4M5 7h14a2 2 0 012 2v1a4 4 0 01-4 4H7a4 4 0 01-4-4V9a2 2 0 012-2zm2 10h10M9 21h6m-3-4v4"/></svg>);
+      const IconCircleDot = () => (<svg className="w-3.5 h-3.5 inline text-blue-400" fill="none" viewBox="0 0 24 24" stroke="currentColor"><circle cx="12" cy="12" r="9" strokeWidth="2"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>);
+      const IconBarChart = () => (<svg className="w-4 h-4 inline text-emerald-400" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"/></svg>);
+      const IconRadio = () => (<svg className="w-3.5 h-3.5 inline text-rose-400 animate-pulse" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 18.75a6 6 0 100-12 6 6 0 000 12z"/><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19.071 4.929a10 10 0 010 14.142M4.929 4.929a10 10 0 000 14.142"/></svg>);
+      const IconVolume2 = () => (<svg className="w-3.5 h-3.5 inline text-emerald-400" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15.536 8.464a5 5 0 010 7.072M18.364 5.636a9 9 0 010 12.728M11 5L6 9H2v6h4l5 4V5z"/></svg>);
+      const IconShieldAlert = () => (<svg className="w-3.5 h-3.5 inline text-amber-400" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>);
+      const IconSparkles = () => (<svg className="w-3.5 h-3.5 inline text-purple-400" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 3v4M19 3v4M5 7h14a2 2 0 012 2v1a4 4 0 01-4 4H7a4 4 0 01-4-4V9a2 2 0 012-2zm2 10h10M9 21h6m-3-4v4"/></svg>);
+      const IconActivity = () => (<svg className="w-3.5 h-3.5 inline" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>);
+      const IconInfo = () => (<svg className="w-3.5 h-3.5 inline" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>);
+      const IconGitCompare = () => (<svg className="w-3.5 h-3.5 inline" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4"/></svg>);
+      const IconBot = () => (<svg className="w-3.5 h-3.5 inline text-blue-400" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"/></svg>);
+      const IconZap = () => (<svg className="w-3 h-3 inline text-amber-400" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>);
+      const IconSend = () => (<svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/></svg>);
+      const IconPlay = () => (<svg className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>);
+      const IconPause = () => (<svg className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>);
+
+      const COMPOUND_STYLE = {
+        SOFT: 'bg-red-500/20 text-red-400 border-red-500/40',
+        MEDIUM: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
+        HARD: 'bg-slate-100/20 text-white border-white/40',
+        INTERMEDIATE: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',
+        WET: 'bg-blue-500/20 text-blue-300 border-blue-500/40',
+      };
+      const COMPOUND_LETTER = { SOFT: 'S', MEDIUM: 'M', HARD: 'H', INTERMEDIATE: 'I', WET: 'W' };
+
+      function App() {
+        const [phase, setPhase] = useState('loading'); // loading | ready | error
+        const [loadMsg, setLoadMsg] = useState('Finding a race session…');
+        const [errMsg, setErrMsg] = useState('');
+
+        // raw fetched data, kept out of hot-path state
+        const dataRef = useRef({
+          session: null,
+          driversMeta: [],       // ordered array
+          lapsByNumber: {},      // driver_number -> { lapNumber -> lapObj }
+          lapsSorted: {},        // driver_number -> [lapObj...] sorted by lap_number
+          intervals: {},         // driver_number -> [ {date, gap_to_leader, interval} ] sorted
+          position: {},          // driver_number -> [ {date, position} ] sorted
+          stints: {},            // driver_number -> [ {lap_start, lap_end, compound} ]
+          pit: {},                // driver_number -> [ {lap_number, pit_duration} ]
+          raceControl: [],       // sorted by date
+          teamRadio: [],         // sorted by date
+          weather: [],           // sorted by date
+          totalLaps: 1,
+        });
+
+        const [selectedDriver, setSelectedDriver] = useState(null);
+        const [compareDriver, setCompareDriver] = useState(null);
+        const [currentLap, setCurrentLap] = useState(1);
+        const [isPlaying, setIsPlaying] = useState(true);
+        const [speed, setSpeed] = useState(1);
+        const [bottomTab, setBottomTab] = useState('telemetry');
+        const [isChampionshipOpen, setIsChampionshipOpen] = useState(false);
+        const [audioMuted, setAudioMuted] = useState(false);
+        const [toasts, setToasts] = useState([]);
+        const seenEventsRef = useRef(new Set());
+
+        const [snapshot, setSnapshot] = useState([]); // computed leaderboard array
+        const [nowIso, setNowIso] = useState(null);
+        const [raceStatus, setRaceStatus] = useState('GREEN FLAG');
+        const [weatherNow, setWeatherNow] = useState(null);
+        const [visibleRadio, setVisibleRadio] = useState([]);
+        const [visibleRC, setVisibleRC] = useState([]);
+        const [trackPath, setTrackPath] = useState(null); // { d, sfX, sfY }
+        const [hoveredDriver, setHoveredDriver] = useState(null);
+        const audioRef = useRef(null);
+
+        const [aiChat, setAiChat] = useState([
+          { role: 'assistant', text: 'AI Race Strategist online. Telemetry replay linked to live session data. Ask me about pit windows, tyre degradation, gap deltas, or what a flag change means for strategy.' }
+        ]);
+        const [aiInput, setAiInput] = useState('');
+        const [isAiLoading, setIsAiLoading] = useState(false);
+        const chatEndRef = useRef(null);
+
+        // ---------- 1. load a real session from OpenF1 ----------
+        useEffect(() => {
+          let cancelled = false;
+          async function load() {
+            try {
+              setLoadMsg('Finding a race session…');
+              const candidates = [
+                `${OPENF1}/sessions?country_name=Belgium&session_type=Race&year=2024`,
+                `${OPENF1}/sessions?country_name=Belgium&session_type=Race&year=2023`,
+                `${OPENF1}/sessions?session_type=Race&year=2024`,
+              ];
+              let sessions = [];
+              let lastCandidateErr = null;
+              for (const url of candidates) {
+                try {
+                  const res = await getJSON(url);
+                  if (res && res.length) { sessions = res; break; }
+                } catch (e) { lastCandidateErr = e; }
+                await new Promise(r => setTimeout(r, 180));
+              }
+              if (!sessions.length) throw (lastCandidateErr || new Error('No matching session found on OpenF1'));
+              const session = sessions[sessions.length - 1];
+              const sk = session.session_key;
+
+              setLoadMsg(`Loading ${session.circuit_short_name || session.location} — drivers & laps…`);
+              const [drivers, laps, stints, pit, raceControl, teamRadio, weather] = await getJSONSequential([
+                `${OPENF1}/drivers?session_key=${sk}`,
+                `${OPENF1}/laps?session_key=${sk}`,
+                `${OPENF1}/stints?session_key=${sk}`,
+                `${OPENF1}/pit?session_key=${sk}`,
+                `${OPENF1}/race_control?session_key=${sk}`,
+                `${OPENF1}/team_radio?session_key=${sk}`,
+                `${OPENF1}/weather?session_key=${sk}`,
+              ]);
+
+              setLoadMsg('Loading gap & position history — this one can take a few seconds…');
+              const [intervals, position] = await getJSONSequential([
+                `${OPENF1}/intervals?session_key=${sk}`,
+                `${OPENF1}/position?session_key=${sk}`,
+              ]);
+
+              if (cancelled) return;
+
+              // de-dupe drivers, keep those who actually have laps
+              const dedupedDrivers = [];
+              const seen = new Set();
+              for (const d of drivers) {
+                if (!seen.has(d.driver_number)) { seen.add(d.driver_number); dedupedDrivers.push(d); }
+              }
+
+              const lapsByNumber = {};
+              const lapsSorted = {};
+              let maxLap = 1;
+              for (const l of laps) {
+                const dn = l.driver_number;
+                if (!lapsByNumber[dn]) lapsByNumber[dn] = {};
+                lapsByNumber[dn][l.lap_number] = l;
+                if (!lapsSorted[dn]) lapsSorted[dn] = [];
+                lapsSorted[dn].push(l);
+                if (l.lap_number > maxLap) maxLap = l.lap_number;
+              }
+              Object.values(lapsSorted).forEach(arr => arr.sort((a, b) => a.lap_number - b.lap_number));
+
+              const groupSort = (arr, dateKey = 'date') => {
+                const map = {};
+                for (const item of arr) {
+                  const dn = item.driver_number;
+                  if (!map[dn]) map[dn] = [];
+                  map[dn].push(item);
+                }
+                Object.values(map).forEach(a => a.sort((x, y) => (x[dateKey] < y[dateKey] ? -1 : 1)));
+                return map;
+              };
+
+              const intervalsMap = groupSort(intervals);
+              const positionMap = groupSort(position);
+              const stintsMap = {};
+              for (const s of stints) {
+                const dn = s.driver_number;
+                if (!stintsMap[dn]) stintsMap[dn] = [];
+                stintsMap[dn].push(s);
+              }
+              Object.values(stintsMap).forEach(a => a.sort((x, y) => x.lap_start - y.lap_start));
+              const pitMap = {};
+              for (const p of pit) {
+                const dn = p.driver_number;
+                if (!pitMap[dn]) pitMap[dn] = [];
+                pitMap[dn].push(p);
+              }
+
+              raceControl.sort((a, b) => (a.date < b.date ? -1 : 1));
+              teamRadio.sort((a, b) => (a.date < b.date ? -1 : 1));
+              weather.sort((a, b) => (a.date < b.date ? -1 : 1));
+
+              // keep only drivers who have at least a few laps recorded
+              const activeDrivers = dedupedDrivers.filter(d => lapsSorted[d.driver_number] && lapsSorted[d.driver_number].length > 2);
+
+              dataRef.current = {
+                session, driversMeta: activeDrivers.length ? activeDrivers : dedupedDrivers,
+                lapsByNumber, lapsSorted, intervals: intervalsMap, position: positionMap,
+                stints: stintsMap, pit: pitMap, raceControl, teamRadio, weather,
+                totalLaps: maxLap,
+              };
+
+              const firstDn = (activeDrivers[0] || dedupedDrivers[0]).driver_number;
+              const secondDn = (activeDrivers[1] || dedupedDrivers[1] || activeDrivers[0]).driver_number;
+              setSelectedDriver(firstDn);
+              setCompareDriver(secondDn);
+              setCurrentLap(3);
+              setPhase('ready');
+
+              // best-effort: trace the real circuit shape from one clean lap of telemetry
+              try {
+                setLoadMsg('Tracing circuit shape from telemetry…');
+                const traceDn = firstDn;
+                const lapsArr = lapsSorted[traceDn] || [];
+                // pick a lap in the middle of the race, avoiding lap 1 (start) and the last lap
+                const midIdx = Math.min(lapsArr.length - 2, Math.max(1, Math.floor(lapsArr.length / 2)));
+                const lapObj = lapsArr[midIdx];
+                const nextLapObj = lapsArr[midIdx + 1];
+                if (lapObj?.date_start && nextLapObj?.date_start) {
+                  const locUrl = `${OPENF1}/location?session_key=${sk}&driver_number=${traceDn}&date>${encodeURIComponent(lapObj.date_start)}&date<${encodeURIComponent(nextLapObj.date_start)}`;
+                  const points = await getJSON(locUrl);
+                  if (points && points.length > 20) {
+                    const xs = points.map(p => p.x), ys = points.map(p => p.y);
+                    const minX = Math.min(...xs), maxX = Math.max(...xs);
+                    const minY = Math.min(...ys), maxY = Math.max(...ys);
+                    const rangeX = Math.max(1, maxX - minX), rangeY = Math.max(1, maxY - minY);
+                    const pad = 30, W = 400, H = 300;
+                    const scale = Math.min((W - pad * 2) / rangeX, (H - pad * 2) / rangeY);
+                    const offX = (W - rangeX * scale) / 2;
+                    const offY = (H - rangeY * scale) / 2;
+                    // downsample for a smoother, lighter path
+                    const step = Math.max(1, Math.floor(points.length / 220));
+                    const sampled = points.filter((_, i) => i % step === 0);
+                    const toXY = (p) => [offX + (p.x - minX) * scale, H - (offY + (p.y - minY) * scale)];
+                    let d = '';
+                    sampled.forEach((p, i) => {
+                      const [px, py] = toXY(p);
+                      d += `${i === 0 ? 'M' : 'L'} ${px.toFixed(1)} ${py.toFixed(1)} `;
+                    });
+                    d += 'Z';
+                    const [sfX, sfY] = toXY(sampled[0]);
+                    setTrackPath({ d, sfX, sfY });
+                  }
+                }
+              } catch (traceErr) {
+                console.warn('Could not trace circuit shape, using fallback outline', traceErr);
+              }
+            } catch (err) {
+              console.error(err);
+              if (!cancelled) { setErrMsg(err.message || 'Failed to load OpenF1 data'); setPhase('error'); }
+            }
+          }
+          load();
+          return () => { cancelled = true; };
+        }, []);
+
+        // ---------- 2. compute snapshot whenever currentLap changes ----------
+        useEffect(() => {
+          if (phase !== 'ready') return;
+          const d = dataRef.current;
+          const { driversMeta, lapsByNumber, lapsSorted, intervals, position, stints, pit } = d;
+
+          // "now" = latest lap start timestamp among drivers at this lap
+          let now = null;
+          for (const dm of driversMeta) {
+            const lap = lapsByNumber[dm.driver_number]?.[currentLap];
+            if (lap?.date_start && (!now || lap.date_start > now)) now = lap.date_start;
+          }
+          if (!now) now = d.session?.date_start;
+          setNowIso(now);
+
+          const rows = driversMeta.map(dm => {
+            const dn = dm.driver_number;
+            let lap = lapsByNumber[dn]?.[currentLap];
+            if (!lap) {
+              // fall back to nearest earlier lap
+              const arr = lapsSorted[dn] || [];
+              for (let i = arr.length - 1; i >= 0; i--) {
+                if (arr[i].lap_number <= currentLap) { lap = arr[i]; break; }
+              }
+            }
+            // personal best up to this lap
+            let best = null;
+            const arr = lapsSorted[dn] || [];
+            for (const l of arr) {
+              if (l.lap_number > currentLap) break;
+              if (l.lap_duration && (!best || l.lap_duration < best)) best = l.lap_duration;
+            }
+            const stintArr = stints[dn] || [];
+            let stint = stintArr.find(s => s.lap_start <= currentLap && (s.lap_end == null || currentLap <= s.lap_end));
+            if (!stint) stint = stintArr[stintArr.length - 1];
+            const tyreLaps = stint ? Math.max(1, currentLap - stint.lap_start + 1) : null;
+
+            const posEntry = latestAtOrBefore(position[dn], now);
+            const intEntry = latestAtOrBefore(intervals[dn], now);
+            const pitCount = (pit[dn] || []).filter(p => p.lap_number <= currentLap).length;
+
+            return {
+              dn, name: dm.name_acronym || dm.broadcast_name || dm.full_name,
+              fullName: dm.full_name, team: dm.team_name, color: dm.team_colour ? `#${dm.team_colour}` : '#888888',
+              num: dn,
+              pos: posEntry?.position ?? 99,
+              gap: intEntry?.gap_to_leader ?? null,
+              interval: intEntry?.interval ?? null,
+              tyre: stint?.compound || 'UNK',
+              tyreLaps,
+              lastLapNum: lap?.lap_number ?? null,
+              lastLap: lap?.lap_duration ?? null,
+              s1: lap?.duration_sector_1 ?? null,
+              s2: lap?.duration_sector_2 ?? null,
+              s3: lap?.duration_sector_3 ?? null,
+              onThisLap: lap?.lap_number === currentLap,
+              best,
+              pitStops: pitCount,
+            };
+          });
+
+          rows.sort((a, b) => a.pos - b.pos);
+
+          // best-sector flags among rows currently on this exact lap
+          const onLap = rows.filter(r => r.onThisLap);
+          const bestS1 = onLap.length ? Math.min(...onLap.filter(r => r.s1 != null).map(r => r.s1)) : null;
+          const bestS2 = onLap.length ? Math.min(...onLap.filter(r => r.s2 != null).map(r => r.s2)) : null;
+          const bestS3 = onLap.length ? Math.min(...onLap.filter(r => r.s3 != null).map(r => r.s3)) : null;
+          rows.forEach(r => {
+            r.s1Best = r.onThisLap && r.s1 != null && r.s1 === bestS1;
+            r.s2Best = r.onThisLap && r.s2 != null && r.s2 === bestS2;
+            r.s3Best = r.onThisLap && r.s3 != null && r.s3 === bestS3;
+          });
+
+          setSnapshot(rows);
+
+          // flag status derived from race control up to `now`
+          if (now) {
+            const past = d.raceControl.filter(m => m.date <= now);
+            let status = 'GREEN FLAG';
+            for (let i = past.length - 1; i >= 0; i--) {
+              const msg = (past[i].message || '').toUpperCase();
+              if (msg.includes('RED FLAG')) { status = 'RED FLAG'; break; }
+              if (msg.includes('VIRTUAL SAFETY CAR')) { status = 'VSC'; break; }
+              if (msg.includes('SAFETY CAR')) { status = 'SAFETY CAR'; break; }
+              if (msg.includes('GREEN LIGHT') || msg.includes('CLEAR') || msg.includes('GREEN FLAG') || msg.includes('TRACK CLEAR')) { status = 'GREEN FLAG'; break; }
+            }
+            setRaceStatus(status);
+
+            const rc = past.slice(-8).reverse();
+            setVisibleRC(rc);
+            const radio = d.teamRadio.filter(m => m.date <= now).slice(-6).reverse();
+            setVisibleRadio(radio);
+            const w = latestAtOrBefore(d.weather, now);
+            setWeatherNow(w);
+
+            // toast on newly-seen race control events
+            rc.slice(0, 2).forEach(ev => {
+              const key = ev.date + ev.message;
+              if (!seenEventsRef.current.has(key)) {
+                seenEventsRef.current.add(key);
+                const id = Date.now() + Math.random();
+                setToasts(prev => [{ id, title: '🚩 Race Control', desc: ev.message, type: 'info' }, ...prev.slice(0, 3)]);
+                setTimeout(() => setToasts(prev => prev.filter(t => t.id !== id)), 6000);
+              }
+            });
+          }
+        }, [currentLap, phase]);
+
+        // ---------- 3. playback ticker ----------
+        useEffect(() => {
+          if (phase !== 'ready' || !isPlaying) return;
+          const total = dataRef.current.totalLaps;
+          const interval = setInterval(() => {
+            setCurrentLap(prev => (prev >= total ? total : prev + 1));
+          }, SPEED_MS[speed] || 2200);
+          return () => clearInterval(interval);
+        }, [isPlaying, speed, phase]);
+
+        useEffect(() => {
+          if (chatEndRef.current) chatEndRef.current.scrollIntoView({ behavior: 'smooth' });
+        }, [aiChat]);
+
+        const playRadio = (msg) => {
+          if (audioMuted || !msg.recording_url) return;
+          try {
+            if (audioRef.current) { audioRef.current.pause(); }
+            const audio = new Audio(msg.recording_url);
+            audioRef.current = audio;
+            audio.play().catch(() => {});
+          } catch (e) {}
+        };
+
+        const handleAiSubmit = async (e) => {
+          e.preventDefault();
+          if (!aiInput.trim() || isAiLoading) return;
+          const userMsg = { role: 'user', text: aiInput.trim() };
+          const updatedChat = [...aiChat, userMsg];
+          setAiChat(updatedChat);
+          setAiInput('');
+          setIsAiLoading(true);
+
+          const top5 = snapshot.slice(0, 5).map(r =>
+            `P${r.pos}: ${r.name} (${r.team}) ${r.pos === 1 ? 'LEADER' : fmtGap(r.gap)}, interval ${fmtInterval(r.interval)}, tyre ${r.tyre} (${r.tyreLaps ?? '?'} laps), pit stops ${r.pitStops}`
+          ).join('\n');
+          const session = dataRef.current.session;
+
+          const systemPrompt = `You are a world-class Formula 1 race strategy chief engineer on the pit wall, reviewing a real historical race replay.
+Session: ${session?.session_name || 'Race'} — ${session?.circuit_short_name || session?.location || ''}, ${session?.country_name || ''} (${session?.year || ''})
+Current lap: ${currentLap} of ${dataRef.current.totalLaps}
+Track flag status: ${raceStatus}
+Current top 5:
+${top5}
+
+Respond concise, data-driven, and authoritative like an elite motorsport engineer over team radio, in 2-3 punchy sentences. Base your analysis only on the data given above; do not invent facts not implied by it.`;
+
+          try {
+            const response = await fetch("https://api.anthropic.com/v1/messages", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                model: ANTHROPIC_MODEL,
+                max_tokens: 1000,
+                system: systemPrompt,
+                messages: updatedChat.map(m => ({ role: m.role, content: m.text })),
+              })
+            });
+            const data = await response.json();
+            const replyText = (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n').trim()
+              || "Copy that. Standing by on the pit wall — telemetry link is a little noisy, say again?";
+            setAiChat(prev => [...prev, { role: 'assistant', text: replyText }]);
+          } catch (error) {
+            setAiChat(prev => [...prev, { role: 'assistant', text: "Radio link dropped — standing by on the backup channel." }]);
+          } finally {
+            setIsAiLoading(false);
+          }
+        };
+
+        const selectedRow = useMemo(() => snapshot.find(r => r.dn === selectedDriver) || snapshot[0], [snapshot, selectedDriver]);
+        const compareRow = useMemo(() => snapshot.find(r => r.dn === compareDriver) || snapshot[1], [snapshot, compareDriver]);
+        const totalLaps = dataRef.current.totalLaps;
+        const session = dataRef.current.session;
+
+        // ---------- loading / error screens ----------
+        if (phase === 'loading') {
+          return (
+            <div className="h-screen w-screen bg-black flex flex-col items-center justify-center gap-4 text-slate-300">
+              <IconRefresh className="animate-spin w-6 h-6" />
+              <div className="font-mono text-xs tracking-widest uppercase">{loadMsg}</div>
+              <div className="text-[10px] font-mono text-slate-600">pulling real session data from openf1.org</div>
+            </div>
+          );
+        }
+        if (phase === 'error') {
+          return (
+            <div className="h-screen w-screen bg-black flex flex-col items-center justify-center gap-3 text-slate-300 px-6 text-center">
+              <IconShieldAlert />
+              <div className="font-mono text-sm text-red-400">Couldn't load race data</div>
+              <div className="text-xs font-mono text-slate-500 max-w-lg break-words">{errMsg}</div>
+              <div className="text-[10px] font-mono text-slate-600 max-w-lg">If this mentions "Failed to fetch" or CORS, your network/browser may be blocking api.openf1.org. If it mentions a 429 status, OpenF1 briefly rate-limited this session — Retry usually fixes it.</div>
+              <button onClick={() => window.location.reload()} className="mt-2 px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-bold">Retry</button>
+            </div>
+          );
+        }
+
+        return (
+          <div className="flex flex-col h-screen w-screen bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-slate-900 via-zinc-950 to-black text-slate-100 font-sans overflow-hidden select-none relative">
+
+            <div className="absolute -top-32 -left-32 w-96 h-96 bg-blue-600/10 rounded-full blur-[120px] pointer-events-none"></div>
+            <div className="absolute top-1/2 right-0 w-96 h-96 bg-rose-600/10 rounded-full blur-[140px] pointer-events-none"></div>
+
+            {/* HEADER */}
+            <header className="h-14 px-5 bg-slate-900/40 backdrop-blur-xl border-b border-white/10 flex items-center justify-between shrink-0 z-30 shadow-[0_4px_20px_0_rgba(0,0,0,0.4)]">
+              <div className="flex items-center gap-5">
+                <div className="flex items-center gap-3">
+                  <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-red-500 to-rose-700 flex items-center justify-center font-black text-white text-xs tracking-tighter shadow-[0_0_12px_rgba(239,68,68,0.5)]">F1</div>
+                  <div>
+                    <h1 className="text-sm font-extrabold tracking-wider bg-clip-text text-transparent bg-gradient-to-r from-white via-slate-200 to-slate-400">
+                      {(session?.session_name || 'RACE').toUpperCase()} — {session?.year}
+                    </h1>
+                    <p className="text-[10px] font-mono text-slate-400 flex items-center gap-2">
+                      <IconMapPin /> {session?.circuit_short_name}, {session?.country_name} • replay
+                    </p>
+                  </div>
+                </div>
+
+                <div className="h-6 w-px bg-white/10 hidden sm:block"></div>
+
+                <div className="hidden sm:flex items-center gap-2">
+                  <span className="px-2.5 py-1 rounded-full bg-white/5 border border-white/10 text-[11px] font-mono font-semibold text-slate-300">OPENF1 REPLAY</span>
+                  <div className="px-3 py-1 rounded-full bg-blue-500/10 border border-blue-500/20 text-[11px] font-mono font-bold text-blue-400 flex items-center gap-1.5">
+                    <IconRefresh className={isPlaying ? "animate-spin" : ""} /> LAP {currentLap} / {totalLaps}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3">
+                {/* playback controls */}
+                <div className="hidden md:flex items-center gap-2 bg-black/40 backdrop-blur-md px-2 py-1 rounded-xl border border-white/10">
+                  <button onClick={() => setIsPlaying(p => !p)} className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-white">
+                    {isPlaying ? <IconPause/> : <IconPlay/>}
+                  </button>
+                  <input type="range" min="1" max={totalLaps} value={currentLap}
+                    onChange={(e) => setCurrentLap(Number(e.target.value))}
+                    className="w-40" />
+                  <div className="flex gap-1">
+                    {[0.5,1,2,4].map(s => (
+                      <button key={s} onClick={() => setSpeed(s)}
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold ${speed===s ? 'bg-blue-500 text-black' : 'text-slate-400 hover:text-white'}`}>{s}x</button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className={`px-4 py-1.5 rounded-xl font-mono text-xs font-black tracking-widest flex items-center gap-2 transition-all duration-500 border shadow-lg ${
+                  raceStatus === 'GREEN FLAG' ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30 shadow-emerald-950/40' :
+                  raceStatus === 'RED FLAG' ? 'bg-red-500/20 text-red-400 border-red-500/40 shadow-red-950/60 animate-pulse' :
+                  'bg-amber-500/15 text-amber-300 border-amber-500/30 shadow-amber-950/40'
+                }`}>
+                  <IconFlag className={raceStatus !== 'GREEN FLAG' ? 'animate-bounce' : ''} /> {raceStatus}
+                </div>
+
+                {weatherNow && (
+                  <div className="hidden lg:flex items-center gap-3 px-3 py-1 rounded-xl bg-white/5 border border-white/10 text-[11px] font-mono text-slate-300">
+                    <div className="flex items-center gap-1 text-amber-400"><IconThermometer /> Track: {weatherNow.track_temperature?.toFixed(0)}°C</div>
+                    <div className="flex items-center gap-1 text-sky-400"><IconWind /> Air: {weatherNow.air_temperature?.toFixed(0)}°C</div>
+                    <div className="flex items-center gap-1 text-blue-400"><IconFlame /> Rain: {weatherNow.rainfall ? 'Yes' : 'No'}</div>
+                  </div>
+                )}
+
+                <button onClick={() => setIsChampionshipOpen(!isChampionshipOpen)}
+                  className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-amber-500/20 to-yellow-600/20 border border-amber-500/30 text-amber-300 text-xs font-bold flex items-center gap-1.5 hover:bg-amber-500/30 transition-all shadow-[0_0_12px_rgba(245,158,11,0.2)]">
+                  <IconTrophy /><span className="hidden md:inline">Classification</span>
+                </button>
+              </div>
+            </header>
+
+            {/* MAIN */}
+            <div className="flex-1 flex overflow-hidden p-3 gap-3 relative">
+
+              {/* LEFT: circuit map */}
+              <div className="w-1/4 min-w-[300px] rounded-2xl bg-slate-900/40 backdrop-blur-xl border border-white/10 p-4 flex flex-col shadow-[0_8px_32px_0_rgba(0,0,0,0.37)] relative overflow-hidden">
+                <div className="flex justify-between items-center mb-3">
+                  <h2 className="text-xs font-black text-slate-400 uppercase tracking-widest flex items-center gap-2"><IconCircleDot /> Race Order Map</h2>
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-white/5 border border-white/10 text-slate-400">{session?.circuit_short_name}</span>
+                </div>
+
+                <div className="flex-1 relative border border-white/5 rounded-xl bg-slate-950/80 flex items-center justify-center p-2 overflow-hidden shadow-inner">
+                  {raceStatus === 'RED FLAG' && (
+                    <div className="absolute inset-0 bg-red-950/30 backdrop-blur-xs flex items-center justify-center pointer-events-none z-20">
+                      <span className="text-red-500 font-mono font-black text-sm tracking-widest animate-pulse border border-red-500/40 px-3 py-1 rounded bg-black/80">RED FLAG • SUSPENDED</span>
+                    </div>
+                  )}
+                  {(raceStatus === 'SAFETY CAR' || raceStatus === 'VSC') && (
+                    <div className="absolute inset-0 bg-amber-950/20 pointer-events-none z-20 border-2 border-amber-500/30 rounded-xl"></div>
+                  )}
+
+                  <svg viewBox="0 0 400 300" className="w-full h-full drop-shadow-[0_0_15px_rgba(59,130,246,0.2)]">
+                    {trackPath ? (
+                      <React.Fragment>
+                        <path d={trackPath.d} fill="none" stroke="rgba(59,130,246,0.15)" strokeWidth="14" strokeLinecap="round" strokeLinejoin="round" />
+                        <path d={trackPath.d} fill="none" stroke="#334155" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round" />
+                        <line x1={trackPath.sfX} y1={trackPath.sfY - 12} x2={trackPath.sfX} y2={trackPath.sfY + 12} stroke="#ef4444" strokeWidth="3" />
+                        <text x={trackPath.sfX + 6} y={trackPath.sfY + 3} fill="#ef4444" fontSize="8" fontFamily="monospace" fontWeight="bold">S/F</text>
+                      </React.Fragment>
+                    ) : (
+                      <React.Fragment>
+                        <path d="M 60,220 C 40,160 80,60 160,50 C 240,40 320,60 350,110 C 380,160 340,240 260,250 C 180,260 140,230 110,230 C 80,230 80,280 60,220 Z" fill="none" stroke="rgba(59,130,246,0.15)" strokeWidth="12" strokeLinecap="round"/>
+                        <path d="M 60,220 C 40,160 80,60 160,50 C 240,40 320,60 350,110 C 380,160 340,240 260,250 C 180,260 140,230 110,230 C 80,230 80,280 60,220 Z" fill="none" stroke="#334155" strokeWidth="6" strokeLinecap="round"/>
+                        <line x1="60" y1="205" x2="60" y2="235" stroke="#ef4444" strokeWidth="3" />
+                        <text x="45" y="245" fill="#ef4444" fontSize="8" fontFamily="monospace" fontWeight="bold">S/F LINE</text>
+                      </React.Fragment>
+                    )}
+
+                    {snapshot.map((d, index) => {
+                      const n = snapshot.length || 1;
+                      const angle = ((d.pos - 1) / n) * Math.PI * 2 - Math.PI / 2;
+                      const cx = 200 + 130 * Math.cos(angle);
+                      const cy = 150 + 80 * Math.sin(angle);
+                      const isSelected = selectedDriver === d.dn;
+                      const isHovered = hoveredDriver === d.dn;
+                      const r = isHovered ? 11 : isSelected ? 9 : 7;
+                      return (
+                        <g key={d.dn} transform={`translate(${cx}, ${cy})`} onClick={() => setSelectedDriver(d.dn)}
+                          onMouseEnter={() => setHoveredDriver(d.dn)} onMouseLeave={() => setHoveredDriver(null)}
+                          className="cursor-pointer dot-transition">
+                          {isSelected && <circle r="14" fill={d.color} opacity="0.35" className="animate-ping" />}
+                          <circle r={r} fill={d.color} stroke="#ffffff" strokeWidth={isSelected || isHovered ? "2" : "1"} style={{ transition: 'r 0.15s ease-out' }} />
+                          <text x="0" y="1.5" fontSize={isSelected || isHovered ? "7" : "6"} fill="#ffffff" textAnchor="middle" dominantBaseline="middle" fontWeight="bold">{d.num}</text>
+                        </g>
+                      );
+                    })}
+                  </svg>
+                </div>
+
+                <div className="mt-3 text-[10px] font-mono text-slate-500 bg-white/5 p-2 rounded-lg border border-white/5">
+                  {trackPath ? 'Track outline traced from real telemetry for this session.' : 'Approximate outline — real telemetry trace unavailable for this session.'} Positions arranged by current race order — click a dot to inspect that driver below.
+                </div>
+              </div>
+
+              {/* CENTER: timing tower */}
+              <div className="flex-1 rounded-2xl bg-slate-900/40 backdrop-blur-xl border border-white/10 flex flex-col shadow-[0_8px_32px_0_rgba(0,0,0,0.37)] overflow-hidden">
+                <div className="p-3 border-b border-white/10 bg-slate-950/60 flex items-center justify-between">
+                  <div className="flex items-center gap-2"><IconBarChart /><span className="text-xs font-black tracking-widest text-slate-200 uppercase">Live Timing Tower (Replay)</span></div>
+                  <div className="text-[10px] font-mono text-slate-400 flex items-center gap-3">
+                    <span>CARS: <strong className="text-white">{snapshot.length}</strong></span>
+                  </div>
+                </div>
+
+                <div className="flex text-[10px] uppercase font-mono font-bold text-slate-400 bg-slate-950/80 px-3 py-2 border-b border-white/5 tracking-wider">
+                  <div className="w-8 text-center">Pos</div>
+                  <div className="w-10 text-center">#</div>
+                  <div className="w-32">Driver</div>
+                  <div className="w-24">Gap</div>
+                  <div className="w-24">Interval</div>
+                  <div className="w-24">Tyre (Age)</div>
+                  <div className="w-24">Last Lap</div>
+                  <div className="flex-1 grid grid-cols-3 text-center"><span>S1</span><span>S2</span><span>S3</span></div>
+                </div>
+
+                <div className="flex-1 overflow-y-auto custom-scrollbar p-2 space-y-1.5">
+                  {snapshot.map((driver) => {
+                    const isSelected = selectedDriver === driver.dn;
+                    return (
+                      <div key={driver.dn} onClick={() => setSelectedDriver(driver.dn)}
+                        className={`flex items-center px-3 py-2.5 rounded-xl cursor-pointer transition-all duration-300 border backdrop-blur-md relative overflow-hidden group ${
+                          isSelected ? 'bg-slate-800/80 border-white/40 shadow-[0_0_20px_rgba(255,255,255,0.1)] scale-[1.01]' : 'bg-slate-950/40 border-white/5 hover:bg-slate-800/40 hover:border-white/20'
+                        }`}>
+                        <div className="absolute left-0 top-0 bottom-0 w-1.5" style={{ backgroundColor: driver.color }} />
+                        <div className="w-8 text-center font-mono font-black text-sm text-slate-200">{driver.pos}</div>
+                        <div className="w-10 text-center font-mono text-xs text-slate-500 font-bold">{driver.num}</div>
+                        <div className="w-32 flex flex-col">
+                          <span className="text-xs font-extrabold text-white tracking-wide group-hover:text-blue-300 transition-colors">{driver.name}</span>
+                          <span className="text-[9px] font-mono font-medium truncate text-slate-400">{driver.team}</span>
+                        </div>
+                        <div className="w-24 font-mono text-xs text-slate-200 font-semibold">
+                          {driver.pos === 1 ? <span className="text-emerald-400 font-bold">LEADER</span> : fmtGap(driver.gap)}
+                        </div>
+                        <div className="w-24 font-mono text-xs text-slate-400">{fmtInterval(driver.interval)}</div>
+                        <div className="w-24 flex items-center gap-1.5">
+                          <span className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-mono font-black border shadow-sm ${COMPOUND_STYLE[driver.tyre] || 'bg-white/10 text-white border-white/20'}`}>
+                            {COMPOUND_LETTER[driver.tyre] || '?'}
+                          </span>
+                          <span className="text-[10px] font-mono text-slate-400">{driver.tyreLaps ?? '—'}L</span>
+                        </div>
+                        <div className="w-24 font-mono text-xs font-medium text-slate-200">{fmtLap(driver.lastLap)}</div>
+                        <div className="flex-1 grid grid-cols-3 gap-1 font-mono text-xs text-center">
+                          <span className={`py-0.5 rounded ${driver.s1Best ? 'bg-purple-500/20 text-purple-300 font-bold border border-purple-500/30' : 'text-slate-300'}`}>{fmtSector(driver.s1)}</span>
+                          <span className={`py-0.5 rounded ${driver.s2Best ? 'bg-purple-500/20 text-purple-300 font-bold border border-purple-500/30' : 'text-slate-300'}`}>{fmtSector(driver.s2)}</span>
+                          <span className={`py-0.5 rounded ${driver.s3Best ? 'bg-purple-500/20 text-purple-300 font-bold border border-purple-500/30' : 'text-emerald-400 font-medium'}`}>{fmtSector(driver.s3)}</span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* RIGHT: radio, race control, events */}
+              <div className="w-1/4 min-w-[290px] rounded-2xl bg-slate-900/40 backdrop-blur-xl border border-white/10 flex flex-col shadow-[0_8px_32px_0_rgba(0,0,0,0.37)] overflow-hidden">
+                <div className="flex-1 p-3 border-b border-white/10 flex flex-col overflow-hidden">
+                  <div className="flex items-center justify-between mb-2">
+                    <h3 className="text-xs font-black text-slate-400 uppercase tracking-widest flex items-center gap-1.5"><IconRadio /> Team Radio</h3>
+                    <button onClick={() => setAudioMuted(!audioMuted)} className="text-slate-400 hover:text-white transition-colors p-1"><IconVolume2 /></button>
+                  </div>
+                  <div className="flex-1 overflow-y-auto custom-scrollbar space-y-2 pr-1">
+                    {visibleRadio.length === 0 && <div className="text-[10px] font-mono text-slate-600">No radio messages yet at this point in the race.</div>}
+                    {visibleRadio.map((msg, i) => {
+                      const dm = dataRef.current.driversMeta.find(d => d.driver_number === msg.driver_number);
+                      return (
+                        <div key={i} onClick={() => playRadio(msg)} className="p-2.5 rounded-xl bg-slate-950/60 border border-white/5 hover:border-white/20 transition-all cursor-pointer group">
+                          <div className="flex justify-between items-center mb-1">
+                            <span className="text-xs font-extrabold text-slate-200">🎧 {dm?.name_acronym || msg.driver_number}</span>
+                            <span className="text-[9px] font-mono text-slate-500">{msg.date?.slice(11, 19)}</span>
+                          </div>
+                          <p className="text-xs text-slate-300 group-hover:text-white transition-colors">{msg.recording_url ? 'Tap to play team radio clip' : 'Radio clip unavailable'}</p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex-1 p-3 border-b border-white/10 flex flex-col overflow-hidden">
+                  <h3 className="text-xs font-black text-slate-400 uppercase tracking-widest mb-2 flex items-center gap-1.5"><IconShieldAlert /> FIA Race Control</h3>
+                  <div className="flex-1 overflow-y-auto custom-scrollbar space-y-2 pr-1">
+                    {visibleRC.map((rc, i) => {
+                      const msg = (rc.message || '').toUpperCase();
+                      const type = msg.includes('PENALTY') ? 'penalty' : msg.includes('FLAG') || msg.includes('INCIDENT') ? 'incident' : 'clear';
+                      return (
+                        <div key={i} className={`p-2.5 rounded-xl text-xs font-mono border-l-2 bg-slate-950/60 border-y border-r border-white/5 ${
+                          type === 'penalty' ? 'border-l-red-500 text-red-300' : type === 'incident' ? 'border-l-amber-500 text-amber-200' : 'border-l-emerald-500 text-emerald-300'
+                        }`}>
+                          <div className="text-[9px] text-slate-500 mb-0.5">{rc.date?.slice(11, 19)}</div>
+                          <div>{rc.message}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="h-36 p-3 bg-slate-950/40 flex flex-col overflow-hidden">
+                  <h3 className="text-xs font-black text-slate-400 uppercase tracking-widest mb-2 flex items-center gap-1.5"><IconSparkles /> New Events</h3>
+                  <div className="flex-1 overflow-y-auto custom-scrollbar space-y-1.5">
+                    {toasts.map(t => (
+                      <div key={t.id} className="p-2 rounded-xl bg-white/5 border border-white/10 text-xs flex flex-col backdrop-blur-md animate-fade-in">
+                        <span className="font-bold text-slate-200">{t.title}</span>
+                        <span className="text-[10px] text-slate-400 font-mono">{t.desc}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* BOTTOM */}
+            <div className="h-64 mx-3 mb-3 rounded-2xl bg-slate-900/40 backdrop-blur-xl border border-white/10 flex flex-col shrink-0 shadow-[0_8px_32px_0_rgba(0,0,0,0.37)] overflow-hidden">
+              <div className="flex items-center justify-between px-3 bg-slate-950/80 border-b border-white/10">
+                <div className="flex gap-1">
+                  {[
+                    { id: 'telemetry', label: 'Driver Detail', icon: IconActivity },
+                    { id: 'strategy', label: 'Tyre Strategy', icon: IconInfo },
+                    { id: 'compare', label: 'Driver Comparison', icon: IconGitCompare },
+                    { id: 'ai', label: 'AI Race Strategist', icon: IconBot, highlight: true }
+                  ].map(tab => {
+                    const Icon = tab.icon; const active = bottomTab === tab.id;
+                    return (
+                      <button key={tab.id} onClick={() => setBottomTab(tab.id)}
+                        className={`px-4 py-2 text-xs font-bold uppercase tracking-wider flex items-center gap-2 border-b-2 transition-all ${
+                          active ? (tab.highlight ? 'border-blue-400 text-blue-400 bg-blue-500/10' : 'border-emerald-400 text-white bg-white/5') : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-white/5'
+                        }`}>
+                        <Icon />{tab.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="hidden md:flex items-center gap-4 text-xs font-mono">
+                  <div className="flex items-center gap-1.5 text-slate-300"><IconZap /><span>PIT STOPS:</span><span className="font-black text-white">{selectedRow?.pitStops ?? 0}</span></div>
+                </div>
+              </div>
+
+              <div className="flex-1 p-3 overflow-hidden">
+                {bottomTab === 'telemetry' && selectedRow && (
+                  <div className="flex h-full gap-4">
+                    <div className="w-64 bg-slate-950/60 border border-white/5 rounded-xl p-3 flex flex-col justify-between">
+                      <div className="flex justify-between items-center border-b border-white/5 pb-1.5">
+                        <span className="text-sm font-black text-white">{selectedRow.name} — {selectedRow.fullName}</span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2 text-center">
+                        <div className="bg-white/5 p-2 rounded-lg border border-white/5">
+                          <div className="text-[9px] font-mono text-slate-400 uppercase">Position</div>
+                          <div className="text-lg font-mono font-black text-white">P{selectedRow.pos}</div>
+                        </div>
+                        <div className="bg-white/5 p-2 rounded-lg border border-white/5">
+                          <div className="text-[9px] font-mono text-slate-400 uppercase">Best Lap</div>
+                          <div className="text-lg font-mono font-black text-emerald-400">{fmtLap(selectedRow.best)}</div>
+                        </div>
+                        <div className="bg-white/5 p-2 rounded-lg border border-white/5">
+                          <div className="text-[9px] font-mono text-slate-400 uppercase">Tyre</div>
+                          <div className="text-lg font-mono font-black text-amber-400">{selectedRow.tyre} ({selectedRow.tyreLaps ?? '—'}L)</div>
+                        </div>
+                        <div className="bg-white/5 p-2 rounded-lg border border-white/5">
+                          <div className="text-[9px] font-mono text-slate-400 uppercase">Pit Stops</div>
+                          <div className="text-lg font-mono font-black text-white">{selectedRow.pitStops}</div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex-1 bg-slate-950/60 border border-white/5 rounded-xl p-3 flex flex-col justify-center items-center gap-3">
+                      <div className="text-xs font-mono text-slate-400 self-start">LAP {selectedRow.lastLapNum ?? currentLap} SECTOR SPLIT</div>
+                      <div className="w-full grid grid-cols-3 gap-3">
+                        {[['S1', selectedRow.s1, selectedRow.s1Best], ['S2', selectedRow.s2, selectedRow.s2Best], ['S3', selectedRow.s3, selectedRow.s3Best]].map(([label, val, isBest]) => (
+                          <div key={label} className={`p-4 rounded-xl border text-center ${isBest ? 'bg-purple-500/20 border-purple-500/40' : 'bg-white/5 border-white/10'}`}>
+                            <div className="text-[10px] font-mono text-slate-400 mb-1">{label}</div>
+                            <div className={`text-xl font-mono font-black ${isBest ? 'text-purple-300' : 'text-white'}`}>{fmtSector(val)}</div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {bottomTab === 'strategy' && (
+                  <div className="h-full flex flex-col gap-3">
+                    <div className="text-xs font-mono text-slate-400">TYRE COMPOUND STINTS THROUGH LAP {currentLap}</div>
+                    <div className="flex-1 bg-slate-950/60 border border-white/5 rounded-xl p-3 flex flex-col justify-around overflow-y-auto custom-scrollbar">
+                      {snapshot.slice(0, 10).map(d => {
+                        const stints = (dataRef.current.stints[d.dn] || []).filter(s => s.lap_start <= currentLap);
+                        return (
+                          <div key={d.dn} className="flex items-center gap-3 text-xs font-mono mb-1.5">
+                            <span className="w-12 font-bold text-white">{d.name}</span>
+                            <div className="flex-1 h-5 bg-white/5 rounded-lg overflow-hidden flex border border-white/5">
+                              {stints.map((s, i) => {
+                                const end = Math.min(s.lap_end || currentLap, currentLap);
+                                const width = Math.max(4, ((end - s.lap_start + 1) / currentLap) * 100);
+                                return (
+                                  <div key={i} className={`h-full text-black font-black text-[9px] flex items-center justify-center border-l border-black/20 ${
+                                    s.compound === 'SOFT' ? 'bg-red-500/80' : s.compound === 'MEDIUM' ? 'bg-amber-500/80' : s.compound === 'HARD' ? 'bg-slate-200/80' : 'bg-blue-400/80'
+                                  }`} style={{ width: `${width}%` }}>
+                                    {COMPOUND_LETTER[s.compound] || '?'}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {bottomTab === 'compare' && selectedRow && compareRow && (
+                  <div className="h-full flex flex-col gap-3 px-2">
+                    <div className="flex justify-center gap-2 text-[10px] font-mono text-slate-500">Comparing two drivers — click timing rows to change selection</div>
+                    <div className="flex-1 bg-slate-950/60 border border-white/5 rounded-xl p-4 flex justify-between items-center">
+                      <div className="text-center">
+                        <div className="text-2xl font-black" style={{ color: selectedRow.color }}>{selectedRow.name}</div>
+                        <div className="text-xs font-mono text-slate-400">{selectedRow.team}</div>
+                        <div className="mt-2 text-xs font-mono text-slate-300">Best: {fmtLap(selectedRow.best)}</div>
+                        <div className="text-xs font-mono text-slate-300">P{selectedRow.pos} • {selectedRow.tyre} ({selectedRow.tyreLaps ?? '—'}L)</div>
+                      </div>
+                      <div className="text-center font-mono space-y-2">
+                        <div className="text-xs text-slate-500">GAP DELTA</div>
+                        <div className="text-xl font-black text-emerald-400">
+                          {(selectedRow.best != null && compareRow.best != null) ? `${(selectedRow.best - compareRow.best >= 0 ? '+' : '')}${(selectedRow.best - compareRow.best).toFixed(3)}s` : '—'}
+                        </div>
+                        <div className="text-[10px] text-slate-500">(best lap so far)</div>
+                      </div>
+                      <div className="text-center">
+                        <div className="text-2xl font-black" style={{ color: compareRow.color }}>{compareRow.name}</div>
+                        <div className="text-xs font-mono text-slate-400">{compareRow.team}</div>
+                        <div className="mt-2 text-xs font-mono text-slate-300">Best: {fmtLap(compareRow.best)}</div>
+                        <div className="text-xs font-mono text-slate-300">P{compareRow.pos} • {compareRow.tyre} ({compareRow.tyreLaps ?? '—'}L)</div>
+                      </div>
+                    </div>
+                    <div className="flex justify-center">
+                      <select value={compareDriver || ''} onChange={(e) => setCompareDriver(Number(e.target.value))}
+                        className="bg-white/5 border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white">
+                        {snapshot.map(d => <option key={d.dn} value={d.dn}>{d.name}</option>)}
+                      </select>
+                    </div>
+                  </div>
+                )}
+
+                {bottomTab === 'ai' && (
+                  <div className="h-full flex gap-3">
+                    <div className="flex-1 flex flex-col bg-slate-950/60 border border-white/5 rounded-xl overflow-hidden">
+                      <div className="flex-1 overflow-y-auto p-3 space-y-2 custom-scrollbar">
+                        {aiChat.map((msg, idx) => (
+                          <div key={idx} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                            <div className={`max-w-[80%] p-2.5 rounded-xl text-xs backdrop-blur-md ${
+                              msg.role === 'user' ? 'bg-blue-600/30 border border-blue-400/30 text-white rounded-br-none' : 'bg-white/5 border border-white/10 text-slate-200 rounded-bl-none'
+                            }`}>
+                              {msg.role === 'assistant' && <IconBot />}
+                              <span className="ml-1.5">{msg.text}</span>
+                            </div>
+                          </div>
+                        ))}
+                        {isAiLoading && <div className="text-[10px] font-mono text-slate-500 pl-1">Strategist is typing…</div>}
+                        <div ref={chatEndRef} />
+                      </div>
+                      <form onSubmit={handleAiSubmit} className="p-2 bg-black/60 border-t border-white/5 flex gap-2">
+                        <input type="text" value={aiInput} onChange={(e) => setAiInput(e.target.value)}
+                          placeholder="Ask AI Strategist about pit windows, gap deltas, tire wear..."
+                          className="flex-1 bg-white/5 border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-blue-500 font-sans"
+                          disabled={isAiLoading} />
+                        <button type="submit" disabled={isAiLoading || !aiInput.trim()}
+                          className="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white px-3 py-1.5 rounded-lg text-xs font-bold flex items-center justify-center transition-colors">
+                          <IconSend />
+                        </button>
+                      </form>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {isChampionshipOpen && (
+              <div className="absolute right-4 top-16 bottom-20 w-80 bg-slate-900/90 backdrop-blur-2xl border border-white/15 rounded-2xl shadow-2xl p-4 z-40 flex flex-col animate-slide-in">
+                <div className="flex justify-between items-center mb-3 pb-2 border-b border-white/10">
+                  <h3 className="text-xs font-black uppercase text-amber-400 tracking-wider flex items-center gap-2"><IconTrophy /> Current Classification — Lap {currentLap}</h3>
+                  <button onClick={() => setIsChampionshipOpen(false)} className="text-slate-400 hover:text-white">✕</button>
+                </div>
+                <div className="flex-1 overflow-y-auto custom-scrollbar space-y-2">
+                  {snapshot.map(d => (
+                    <div key={d.dn} className="p-2 rounded-xl bg-white/5 border border-white/5 flex items-center justify-between text-xs font-mono">
+                      <div className="flex items-center gap-2">
+                        <span className="font-bold text-slate-400">P{d.pos}</span>
+                        <span className="font-extrabold text-white">{d.fullName}</span>
+                      </div>
+                      <span className="font-black text-amber-300">{fmtGap(d.gap)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      }
+
+      const root = ReactDOM.createRoot(document.getElementById('root'));
+      root.render(<App />);
+    </script>
+</body>
+</html>
