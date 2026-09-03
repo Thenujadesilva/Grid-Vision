@@ -20,5 +20,3 @@ Built through rapid AI-assisted prototyping and iterative UI development.
 - 🤖 AI race strategist interface
 - ⚡ Responsive dark UI
 
-
-#To run the program download the HTML file from above and open it.
